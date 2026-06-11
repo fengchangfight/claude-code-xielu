@@ -304,6 +304,162 @@ Claude Code 大量同时使用两种约束方式：
 > - `AgentTool` —— 启动 review agent 并行审查多个维度的代码变更。
 > - `checkPermissions` —— 每个修复建议产生前走权限确认。
 > - `partitionToolCalls` —— 并发读（扫描 diff），串行写（应用修复）。
+
+---
+
+## Part 10: Agent 执行模型与基础设施（新增于 2026-06-11）
+
+### 10.1 Agent 的本质是什么？
+
+Agent 的定义有很多种说法——"子 AI"、"worker"、"自动任务执行者"。从代码实现看，Agent 到底是什么？能用一句话精准描述吗？
+
+> **答**：Agent = 一段 system prompt + 一套允许的工具，放进一个独立的 queryLoop 里跑到终止。和"主 Claude"的区别只是三样东西换了：身份（system prompt）、能力（工具池）、归属（独立的 queryLoop + agentId）。核心引擎是同一个 `query()`。
+
+### 10.2 Agent 是线程？协程？还是什么？
+
+子 Agent 被 `AgentTool.call()` 启动后，它在操作系统层面是什么？线程？进程？协程？
+
+> **答**：都不是。每个 Agent 实例是一个 `async generator`（`queryLoop`），在 Bun 单线程事件循环上运行。多个 agent "并发" = 多个 async generator 在同一个事件循环里通过 `await` 交错推进。类比 Python asyncio——`asyncio.create_task()` 等价于 `void runAgent()`，`asyncio.gather()` 等价于 `Promise.all()`。本质都是单线程协作式并发。
+
+### 10.3 LLM 能"动态创建" Agent 吗？
+
+Agent 能做的事取决于它的 tools 和 system prompt。如果说 Agent(Explore) 和 Agent(Plan) 是不同 agent，那 LLM 能不能在运行时自己"发明"一个新的 agent 类型？
+
+> **答**：不能。LLM 只能从已有注册表里选模板 + 写 prompt。AgentTool.call() 做的事情是：拿注册表里的 AgentDefinition → 生成 system prompt → 组装工具池 → `runAgent()` 启动实例。LLM 选 `subagent_type` + 写 `prompt` 内容——模板是死的，只能挑不能造。用户自定义 agent 需要写 `.claude/agents/*.md`，不是模型在对话中创建的。
+
+### 10.4 Fork 和普通 Agent 什么时候选哪个？
+
+Fork 有缓存优势（首请求命中 prompt cache），为什么不全用 fork？
+
+> **答**：Fork 灌给子 agent 父的全部上下文。优势是首请求缓存命中（快 60%+）。但代价是——子 agent 的上下文被父污染。如果子任务是完全独立的领域（"帮我查下机票" vs 父在修数据库迁移脚本），无关上下文会干扰模型注意力。3 个绕路的 turn 比 5 秒缓存值钱。判断标准：子 agent 和父做的事情**有多像**——越像越该 fork，越不像越该独立。
+
+### 10.5 为什么需要 worktree 隔离？
+
+既然 toolOrchestration 已经保证写工具串行了，为什么还需要 git worktree 隔离？
+
+> **答**：toolOrchestration 只保证**同一个 assistant 消息里的 tool** 串行。两个不同 agent 如果都在主工作区操作 Git——A git commit 完 B 立即 git commit——B commit 的会包含 A 修改的未预期文件。npm 依赖也互相干扰。Worktree 给每个 agent 独立的沙箱——各自改各自的，互不影响。
+
+### 10.6 agentDefinitions 的 6 层覆盖是怎么工作的？
+
+内置 6 个 agent，用户也可以自定义。如果用户写了一个也叫 `Explore` 的 agent，会发生什么？
+
+> **答**：`getActiveAgentsFromList()` 从低优先级到高遍历——同名覆盖。`builtInAgents` → `pluginAgents` → `userSettings` → `projectSettings` → `flagSettings` → `managedAgents`。用户写的 `Explore`（`source: 'userSettings'`）覆盖内置的 `Explore`（`source: 'built-in'`）。组织下发的 `Explore`（`source: 'policySettings'`）覆盖用户的。如果组织禁了 Explore（deny rule），连用户版本的也不会出现在 `activeAgents` 里。
+
+### 10.7 一个 Agent 从定义到执行经历了哪些步骤？
+
+> **答**：
+> 1. 加载：`getAgentDefinitionsWithOverrides()` 扫描所有来源 → AgentDefinitionsResult
+> 2. 注入：写入 `ToolUseContext.options.agentDefinitions`
+> 3. 暴露：`AgentTool.prompt()` 列出可用 agent 名称，模型通过 tool schema 看到列表
+> 4. 选择：模型调 `Agent({ subagent_type: 'X', prompt: '...' })`
+> 5. 查找：`AgentTool.call()` → 按 agentType 查找 → deny/permission/MCP 过滤
+> 6. 组装：生成 system prompt → assembleToolPool → createAgentWorktree（如果需要）
+> 7. 执行：`runAgent()` → `query()` → `queryLoop` → tool calls → stop hooks → return
+> 8. 封装：`mapToolResultToToolResultBlockParam()` → tool_result → 主模型读取
+
+---
+
+## Part 12: 同步 vs 异步 Agent + 工具调用澄清（新增于 2026-06-11）
+
+### 12.1 同步 Agent 有什么好处？为什么不全用异步？
+
+> **答**：三个好处：(1) 结果同一轮立即可用——模型看到结果后立刻修正，省一轮 API 往返；(2) 上下文不中断——结果直接拼入 assistantMessages，不像异步那样在断开的 turn 里重新理解；(3) 模型可以"看了结果立刻改"——Explore → Edit 的衔接在同一个 turn 内完成。但代价是阻塞主线程——agent 跑 60 秒，用户 60 秒无响应。所以同步只适用于短 duration 只读 agent（Explore、Plan）。
+
+### 12.2 异步 agent 的结果一定是下一轮收到吗？
+
+> **答**：不一定。可能是第 N 轮，取决于主模型当前多忙。机制：异步 agent 完成 → `enqueueAgentNotification()` → 入队 priority: 'later'。queryLoop 每轮 drain 队列时，有 Sleep 工具才 drain 'later'，无 Sleep 时只 drain 'next'（用户输入）。所以主模型在密集调工具时，task-notification 被跳过，直到调了 Sleep 或忙完。延迟可以从 1 轮到 5-6 轮不等。Sleep 工具是关键的"清后台消息"信号。
+
+### 12.3 工具一定是 Agent 调用的吗？
+
+> **答**：是。工具没有独立于 agent 的生命周期——所有 `tool.call()` 都在某个 agent 的 queryLoop 里执行。但决策方分两种：模型决定（99%+，模型产出 tool_use → runToolUse）和系统决定（<1%，附件解析 → FileReadTool.call()、MCP server 代理 → 任意 tool.call()）。系统决定的也走完整的 `runToolUse()` → 权限 + hook 检查——载体一样，只是谁决策不同。
+
+### 12.4 设计一个 Agent 系统的 tooling 模块需要解决哪些通用问题？
+
+> **答**：11 个维度：
+> 1. 工具定义与发现（模型怎么知道工具？描述长度 vs 精度）
+> 2. 输入校验（太严不灵活 vs 太松浪费 API）
+> 3. 权限与安全（烦人 vs 危险，auto 模式找平衡）
+> 4. 执行调度（并发快 vs 安全串行，`isConcurrencySafe()` 声明式）
+> 5. 上下文注入（`ToolUseContext` 太大耦合 vs 太小不足）
+> 6. 错误处理（异常转消息，Bash 级联但 Read 不级联）
+> 7. 结果格式化（太长吃 token vs 太短缺信息）
+> 8. 进度反馈（太频繁风暴 vs 太稀疏"卡了"）
+> 9. 隔离与副作用（worktree 按需 + 自动清理）
+> 10. 可扩展性（`buildTool()` 默认值补全——3 个字段起步）
+> 11. 可观测性（分事件 + 脱敏 + OTel）
+
+### 12.5 Sleep 工具在异步通知机制中的作用是什么？
+
+> **答**：Sleep 工具改变队列的 drain 优先级——从只 drain 'next' 变成也 drain 'later'。模型调 Sleep = 告诉系统"我在等，清一下后台消息"。这让 task-notification 有机会在当前轮被消费，而不是等 N 轮。没有 Sleep 时，密集的工具调用 turn 会跳过 'later' 优先级的通知，Agent 的结果继续排着。
+
+## Part 11: 工具错误处理（新增于 2026-06-11）
+
+### 11.1 工具调用错误分为几层？每层做什么？
+
+> **答**：5 层（加 1 层间歇层）：
+>
+> - **第 1 层**：工具不存在 → `<tool_use_error: No such tool>`。模型记错名字。
+> - **第 2 层**：validateInput 失败 → `<tool_use_error: File not found>`。提前拦截，省 API 调用。
+> - **第 3 层**：checkPermissions deny → `REJECT_MESSAGE`。用户拒绝，模型换策略。
+> - **第 4 层**：tool.call() 抛异常 → `formatError()` + PostToolUseFailure hooks。异常转消息不转 throw。
+> - **第 4.5 层**：StreamingToolExecutor 级联终止。Bash 出错 → sibling abort → 兄弟 tool 收到 synthetic error。但 Read/WebFetch 错误不级联。
+> - **第 5 层**：queryLoop 兜底。如果整个工具执行链崩溃 → 补发 missing tool_result + 退场 turn。
+
+### 11.2 为什么错误"不抛"而是变成消息？
+
+> **答**：核心哲学——**错误不崩溃，而是变成消息。** 所有错误包装成 `is_error: true` 的 tool_result 喂回模型，让模型自己决定（重试？换方案？报告用户？）。这和传统软件 try/catch 做分支判断不同——AI agent 把错误当作另一种输入交给模型的自然语言推理去处理。优势：模型可以自适应——文件不存在就 ls 看看有什么文件；权限拒绝就问用户；bash 失败就修命令重试。
+
+### 11.3 为什么只有 Bash 错误触发 StreamingToolExecutor 的级联终止？
+
+> **答**：Bash 命令有隐式依赖链——`mkdir` 失败 → 后续 `cd`/`touch` 无意义。Read/WebFetch 错误不级联，因为一个文件读失败不影响另一个文件的搜索。这种选择性级联避免了"过度终止"——一个 Grep 出错不该杀掉 5 个其他搜索。
+
+### 11.4 错误分类表为什么区分 ShellError 和一般 Error？
+
+> **答**：ShellError 是模型在 shell 中执行命令失败的产物——错误信息在 stderr 里，对模型有意义（"command not found: npmm" → 模型拼错了，修正即可）。一般 Error 可能包含敏感信息（堆栈、内部路径）。ShellError 不记 logError（因为不一定是代码 bug），一般 Error 要记。ShellError 名不被 minification 破坏（构造器名下），一般 Error 名可能被 minify 成单个字符。
+
+---
+
+## Part 13: MCP 工具 + Abort + 依赖处理（新增于 2026-06-11）
+
+### 13.1 普通工具和 MCP 工具有什么本质区别？
+
+> **答**：六个核心差异：
+> - **定义**：普通工具用 `buildTool()` TypeScript 代码；MCP 用 `{ ...MCPTool }` + 服务器 JSON
+> - **Schema**：普通用 Zod；MCP 用 JSON Schema（`inputJSONSchema`）
+> - **call()**：普通是本地逻辑；MCP 是 RPC 代理（`client.callTool()`）
+> - **权限**：普通可自己判断 allow/deny；MCP 永远 `passthrough`（信任不足，走分类器）
+> - **并发安全**：普通基于 input 动态判断；MCP 依赖服务器的 `readOnlyHint`/`destructiveHint`（静态标记）
+> - **描述**：普通可控；MCP 需截断到 `MAX_MCP_DESCRIPTION_LENGTH`
+
+### 13.2 MCP 工具和普通工具的权限模型为什么不同？
+
+> **答**：因为信任度不同。普通工具是 Anthropic 写的——ReadTool 永远只读，不需要每次弹确认。MCP 工具是第三方服务器提供的——Claude Code 不知道 github search 工具会做什么，只能信赖服务器声明的 `readOnlyHint`/`destructiveHint` 标记。所以 MCP 工具永远 `passthrough`——不做自己的判断，交给 auto 分类器或用户确认。
+
+### 13.3 工具的 abort controller 怎么用？三层树是怎么工作的？
+
+> **答**：三级级联树，单向向下传播：
+> 1. root (`toolUseContext.abortController`)——用户 ESC → 整个 turn 终止
+> 2. sibling (`StreamingToolExecutor.siblingAbortController`)——Bash 错误 → 杀兄弟 tool，不杀父（queryLoop 继续）
+> 3. per-tool (`toolAbortController`)——权限拒绝 / Bash 子进程监听
+>
+> 特殊情况：`toolAbortController` 的 abort 事件监听器区分 reason——`sibling_error` 不冒泡（只杀平级），其他 reason（权限拒绝）向上冒泡到 root。
+
+> **答**：`createChildAbortController()` 使用 **WeakRef** 防止内存泄漏。父 controller 不持有对子 controller 的强引用——如果子被丢弃但没被 abort，它可以被 GC 回收。子被 abort 时，自动从父的 listener 列表里移除自己（`{ once: true }`）。这避免了常见于 abort 树的内存问题——1000 个 subagent 创建了 1000 个子 controller，如果都强引用，父 signal 的 listener 列表会膨胀。
+
+### 13.5 "杀"一个子 agent 的实质是什么？
+
+> **答**：不是 OS 的 `kill`。三步 JavaScript 操作：(1) 改 `task.status = 'killed'`；(2) `abortController.abort('user_request')`；(3) 子 agent 下次 `await` 醒来 → 自检 `signal.aborted` → 清理 → `return`。如果子 agent 在等 `await callModel()` 时不会被中断——必须等当前 API 请求完成。但 agent 从不死循环（都是 await I/O），所以一定会在下一个 `await` 点响应。
+
+### 13.6 StreamingToolExecutor 如何在存在依赖的情况下提前执行工具？
+
+> **答**：依赖不需要显式声明。`isConcurrencySafe` 声明式分区保证：
+> - `canExecuteTool()`——正在跑的都是 safe tool + 自己也是 safe → 并发；否则排队
+> - `processQueue()` 遇到 unsafe tool → `break`（后续全停）
+> - `getCompletedResults()` 按到达顺序 yield，不按完成顺序
+>
+> 写入工具 (`isConcurrencySafe: false`) 自动卡住后续所有 queued 工具 → 串行。只读工具看到前面没 unsafe 工具在执行 → 并发。依赖不声自明。
+>
+> **还有一个关键因素**：模型**在同一个 assistant message 里**很少同时产出有强依赖关系的 tool_use。模型"思维链"通常是——描述→读→分析，每步后等 tool_result，不会一下把读和改全部在同一个 turn 发出。所以实际碰撞概率低。
 >
 > **新建**：
 > - `ReviewCommand`（slash command，继承现有命令框架）

@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(\\(Get-Content 'c:\\\\Users\\\\Administrator\\\\test\\\\claude-code-xielu\\\\docs\\\\questions.md'\\).Count)",
+      "PowerShell(\\(Get-Content 'c:\\\\Users\\\\Administrator\\\\test\\\\claude-code-xielu\\\\docs\\\\codereading.md'\\).Count)",
+      "Bash(powershell -c \"\\(Get-Content 'c:\\\\Users\\\\Administrator\\\\test\\\\claude-code-xielu\\\\src\\\\services\\\\tools\\\\toolExecution.ts'\\).Count\")"
+    ]
+  }
+}

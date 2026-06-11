@@ -838,3 +838,653 @@ Agent 的 `aliases: ['Task']` 让旧 API 调用（用 `Task` 而非 `Agent`）�
 ### 一句话总结
 
 **Tool.ts 做三件事：定接口（五十多种工具统一形状）、定默认值（安全优先，fail-closed）、定类型流（`buildTool<D>` 泛型让每个工具的精确类型从定义点无损传播到所有调用点）。** 新工程师加工具只需 `buildTool({ name, call, inputSchema })`——三个字段，一个函数。这就是好接口设计的定义。
+
+## 2026-06-11 — AgentTool.tsx 白话解读
+
+### 做什么
+
+**让 Claude 能派另一个 Claude 去干活。** 它是 `buildTool({ name: 'Agent' })` 的 1400 行实现——Claude Code 里最长、最复杂的工具文件。
+
+### 调用入口三段分流
+
+[AgentTool.tsx:284-316](src/tools/AgentTool/AgentTool.tsx#L284-L316)：
+
+```
+AgentTool.call()
+├── teamName && name → spawnTeammate()  (swarm: tmux/in-process 队友)
+├── 缺 subagent_type + fork gate 开 → fork 路径 (继承父全部上下文)
+└── 有 subagent_type → 普通 agent 路径 (独立身份 + 独立工具池)
+```
+
+### 三条路径的 system prompt 来源
+
+| 路径 | system prompt 来源 | 缓存 |
+|------|-------------------|------|
+| Fork | `toolUseContext.renderedSystemPrompt`（父的渲染后字节） | **命中**——字节级相同 |
+| 普通 agent | `selectedAgent.getSystemPrompt()` + `enhanceSystemPromptWithEnvDetails()` | 冷启动——独立生成 |
+| Swarm | 无——不在同一对话里 | 无 |
+
+### 选 Agent 的四步检查
+
+[AgentTool.tsx:337-430](src/tools/AgentTool/AgentTool.tsx#L337-L430)：
+
+1. `allowedAgentTypes` 过滤（父 Agent 写了 `Agent(Explore, Plan)` → 只能这两类）
+2. `filterDeniedAgents()` —— deny rules 过滤（组织策略说禁止某类 agent）
+3. 按 `agentType` 查找
+4. `hasRequiredMcpServers()` —— MCP 依赖检查（声明了需要 github MCP 但没连上 → 抛错，最多等 30 秒）
+
+## 2026-06-11 — 工具调用错误处理
+
+### 核心哲学
+
+**错误不崩溃，而是变成消息。** 不管工具怎么出错——权限拒绝、文件不存在、bash 命令失败、网络超时——全部都包装成 `is_error: true` 的 tool_result 喂回模型。模型自己判断是重试、换方法、还是告诉用户。这和传统软件的 try/catch 做分支判断不同——把错误当作另一种消息交给模型的自然语言推理去处理。
+
+### 5 层错误处理
+
+#### 第 1 层：工具不存在
+
+[toolExecution.ts:369-410](src/services/tools/toolExecution.ts#L369-L410) — 模型幻觉了一个不存在的工具名：
+
+```typescript
+if (!tool) {
+  yield { message: { content: `<tool_use_error>Error: No such tool available: ${toolName}</tool_use_error>`, is_error: true } }
+  return
+}
+```
+
+模型看到错误 → 知道自己记错了工具名 → 换一个。不炸到上层。
+
+#### 第 2 层：输入校验失败（validateInput）
+
+[toolExecution.ts:683-723](src/services/tools/toolExecution.ts#L683-L723) — `tool.validateInput()` 返回 `{ result: false, message, errorCode }`：
+
+```
+ReadTool:  { file_path: "nonexistent.ts" } → validateInput → { result: false, message: "File not found" }
+EditTool:  { old_string: "abc" }           → validateInput → { result: false, message: "old_string not found in file" }
+```
+
+**不浪费 API 去执行一个注定失败的操作。** 在 `tool.call()` 之前就拦住了。
+
+#### 第 3 层：权限拒绝
+
+[toolExecution.ts](src/services/tools/toolExecution.ts) — `checkPermissions()` 返回 `behavior: 'deny'` → 返回 `REJECT_MESSAGE`（"用户拒绝了这个操作"）→ `is_error: true`。模型看到后不再重试同一个调用，改策略。
+
+#### 第 4 层：tool.call() 内抛异常
+
+[toolExecution.ts:1620-1745](src/services/tools/toolExecution.ts#L1620-L1745) — 最主要的错误处理：
+
+```typescript
+try {
+  const result = await tool.call(callInput, ...)
+} catch (error) {
+  // 1. 分类错误
+  const content = formatError(error)
+  const isInterrupt = error instanceof AbortError
+
+  // 2. 跑 PostToolUseFailure hooks
+  for await (const hookResult of runPostToolUseFailureHooks(...)) { ... }
+
+  // 3. 生成 error tool_result — 不 throw，转成消息
+  yield { message: { content: [{ type: 'tool_result', content, is_error: true, tool_use_id }] } }
+}
+```
+
+**关键**：异常不 throw 到上层打断 queryLoop。全部转成 `is_error: true` 的 tool_result → 下一轮模型看到错误 → 自己决定（重试？换方案？报告用户？）。
+
+**错误分类** [toolExecution.ts:150-171](src/services/tools/toolExecution.ts#L150-L171)：
+
+| 错误类型 | 给模型看的内容 | 给分析看的内容 |
+|----------|--------------|--------------|
+| `TelemetrySafeError` | 安全摘要 | 完整 telemetry message |
+| Node.js 文件错误（ENOENT/EACCES） | 原始错误码 | error code string |
+| `ShellError` | shell 输出（标准输出 + 标准错误） | 构造器名（不被 minify） |
+| `AbortError` | "User interrupted" | reason tag |
+| 其他 `Error` | 构造器名 | 构造器名 |
+| 非 Error（string/number） | "UnknownError" | "UnknownError" |
+
+#### 第 4.5 层：StreamingToolExecutor 的级联终止
+
+[StreamingToolExecutor.ts:354-363](src/services/tools/StreamingToolExecutor.ts#L354-L363) — 并发场景特有：
+
+```
+Tool A (Bash: npm install): 执行中 → 出错！
+  ↓
+siblingAbortController.abort('sibling_error')
+  ↓
+Tool B (Bash: npm test):   在队列 → abort → synthetic error: "Cancelled: Bash(npm install) errored"
+Tool C (Read):             在队列 → abort → synthetic error
+Tool D (Grep):             已完成 → 不受影响
+Tool E (Write):            还没开始 → 被跳过
+```
+
+**只有 Bash 错误才触发级联**——Read/WebFetch 错误不触发。因为一个文件读失败不影响另一个文件的搜索，但 bash 命令有隐式依赖链（mkdir 失败 → 后续命令可能无意义）。
+
+```typescript
+if (isErrorResult) {
+  thisToolErrored = true
+  if (tool.block.name === BASH_TOOL_NAME) {   // ← 只有 Bash 触发级联
+    this.hasErrored = true
+    this.siblingAbortController.abort('sibling_error')
+  }
+}
+```
+
+#### 第 5 层：queryLoop 的兜底
+
+[query.ts:955-997](src/query.ts#L955-L997) — 如果 `runTools` 本身抛异常（不是单个 tool 出错，而是整个工具执行链崩溃）：
+
+```typescript
+} catch (error) {
+  yield* yieldMissingToolResultBlocks(assistantMessages, errorMessage)
+  yield createAssistantAPIErrorMessage({ content: errorMessage })
+  return { reason: 'model_error', error }
+}
+```
+
+补发缺失的 tool_result（API 下次调用需要每个 tool_use 都有对应的 tool_result），发 assistant 错误消息，然后退出 turn。
+
+### 完整流程
+
+```
+模型调 Tool("Read", { file_path: "nonexistent.ts" })
+  ↓
+runToolUse()
+  ├─ 工具不存在？              → <tool_use_error: No such tool>
+  ├─ abort 信号？               → CANCEL_MESSAGE
+  ├─ validateInput 失败？       → <tool_use_error: File not found>
+  ├─ checkPermissions deny？    → REJECT_MESSAGE
+  ├─ StreamingToolExecutor abort？→ synthetic error message
+  ├─ tool.call() 抛异常？       → catch → formatError → PostToolUseFailure hooks
+  │                              → <tool_result is_error=true>
+  └─ 成功                      → <tool_result is_error=false>
+  ↓
+流回 queryLoop → 拼入 messages → 下一轮模型看到 <tool_result is_error=true>
+  ↓
+模型决策："文件不存在，让我先 ls 看看有什么文件"
+```
+
+### 关键设计要点
+
+| 设计 | 效果 |
+|------|------|
+| 异常转消息不转 throw | 错误在 turn 内消化，不会炸到 session 级 |
+| validateInput 在 call 之前 | 提前拦截可预判的错误，省 API 调用 |
+| Bash 级联但 Read 不级联 | 精确控制终止半径——该断的断，不该断的继续 |
+| PostToolUseFailure hooks | hook 可以在错误时注入修复建议或额外上下文 |
+| queryLoop 兜底补 missing tool_result | API 不报"tool_use has no tool_result"错误 |
+
+### 同步/异步的 6 条件裁决
+
+[AgentTool.tsx:567](src/tools/AgentTool/AgentTool.tsx#L567)：
+
+```
+shouldRunAsync = (
+  run_in_background           // 模型要求后台
+  || selectedAgent.background // agent 定义标记
+  || isCoordinator            // 工头不等工人
+  || isForkSubagentEnabled()  // fork 统一异步模型
+  || assistantForceAsync      // assistant 不能阻塞用户
+  || isProactiveActive()      // proactive 系统在跑
+) && !isBackgroundTasksDisabled
+```
+
+### 异步路径：射后不管
+
+[AgentTool.tsx:695-764](src/tools/AgentTool/AgentTool.tsx#L695-L764) — ~70 行：
+
+```
+registerAsyncAgent() → void runAgent() → 立即返回 { status: 'async_launched', agentId, outputFile }
+```
+
+agent 完成后 → `enqueueAgentNotification()` → `<task-notification>` 注入主对话队列。Abort controller 和父不绑定——用户 ESC 不影响后台 agent。
+
+### 同步路径：微型 queryLoop 消费器
+
+[AgentTool.tsx:783-1200](src/tools/AgentTool/AgentTool.tsx#L783-L1200) — 代码里最复杂的一段：
+
+```
+runAgent() → for await (message)
+  ├── >2s 无输出 → BackgroundHint（"跑太久了，切后台？"）
+  ├── 用户切后台 → iterator.return() + 重新 runAgent(isAsync:true)
+  ├── ESC → throw AbortError
+  ├── 异常 → extractPartialResult（尽可能返回已有消息）
+  └── done → finalizeAgentTool()
+```
+
+最精妙的部分是**同步中途切异步** [L901-1044](src/tools/AgentTool/AgentTool.tsx#L901-L1044)：跑了一半的 iterator 被 `.return()` 优雅终止（释放 MCP 连接），保留已收集的 `agentMessages`，用完全相同的 `runAgentParams` 重新启动（只改 `isAsync: true`），同步 call 立刻返回 `async_launched`。共享参数，零重复。
+
+## 2026-06-11 — Agent 执行模型
+
+### 不是线程，不是进程，不是传统协程
+
+每个 Agent 实例是**一个 `async generator`**（`queryLoop`），在 Bun 单线程事件循环上运行。多个 agent "并发" = 多个 async generator 在同一个事件循环里通过 `await` 交错推进。
+
+```
+Bun 单线程事件循环
+┌─────────────────────────────────────────┐
+│ 主 agent: await callModel() → 释放       │
+│ 子 agent A: await callModel() → 释放     │
+│ 子 agent B: await tool.call() → 释放     │
+│ 子 agent C: await bash() → 释放          │
+│                                         │
+│ 全是 I/O 等待，谁等到谁推进               │
+└─────────────────────────────────────────┘
+```
+
+### 和 Python asyncio 本质相同
+
+| Python asyncio | JavaScript | 作用 |
+|---------------|------------|------|
+| `asyncio.create_task()` | `void asyncFunc()` | 启动独立任务 |
+| `asyncio.gather()` | `Promise.all()` | 并发等待 |
+| `asyncio.wait(FIRST_COMPLETED)` | `Promise.race()` | 等第一个完成 |
+| `async for` | `for await...of` | 消费异步迭代 |
+| 事件循环 `await` 出让 | 事件循环 `await` 出让 | 协作式调度 |
+
+唯一区别：JavaScript 没有 `asyncio.run()`——事件循环由宿主环境自带。
+
+### 同步 vs 异步 agent 的区别
+
+| | 同步 | 异步 |
+|---|---|---|
+| 主 agent | `await` 等到子 agent 跑完 | 不 wait，立刻返回 |
+| 子 agent | 同一调用栈内执行 | `void` 启动，事件循环独立推进 |
+| 适用 | 快速只读 agent（Explore、Plan） | 长 duration agent |
+
+## 2026-06-11 — agentDefinitions 基础设施
+
+### 是什么
+
+**"有哪些 agent 可用"的完整注册表**。六大来源，按优先级覆盖：
+
+```
+builtInAgents        最低优先级（6 个内置）
+  ↓ 覆盖
+pluginAgents          插件提供的
+  ↓ 覆盖
+userSettings          ~/.claude/agents/*.md
+  ↓ 覆盖
+projectSettings       .claude/agents/*.md
+  ↓ 覆盖
+flagSettings          GrowthBook 下发
+  ↓ 覆盖
+managedAgents         最高优先级（组织策略）
+```
+
+[loadAgentsDir.ts:193-221](src/tools/AgentTool/loadAgentsDir.ts#L193-L221) — `getActiveAgentsFromList()`：同名 `agentType` 后面的覆盖前面的。
+
+### Agent 定义结构
+
+[loadAgentsDir.ts:106-166](src/tools/AgentTool/loadAgentsDir.ts#L106-L166) — `AgentDefinition` 是三种子类型的 union：
+
+```typescript
+BuiltInAgentDefinition   → source: 'built-in',   getSystemPrompt({ toolUseContext })
+CustomAgentDefinition    → source: 'userSettings' | 'projectSettings' | ...
+PluginAgentDefinition    → source: 'plugin',      plugin: string
+```
+
+关键 20 个字段：`agentType`、`tools`、`disallowedTools`、`model`、`permissionMode`、`skills`、`mcpServers`、`background`、`isolation`、`maxTurns`、`color`、`memory`、`hooks`、`omitClaudeMd` 等。
+
+### 自定义 Agent
+
+用户写 `.claude/agents/my-agent.md`：
+
+```markdown
+---
+name: my-code-reviewer
+description: Security-focused code reviewer
+tools: Read, Grep, Bash
+model: sonnet
+---
+You are a security reviewer...
+```
+
+系统自动扫描 → `parseAgentFromMarkdown()` → Zoe schema 校验 → `CustomAgentDefinition`。
+
+### Agent 的本质
+
+**Agent = 一段 system prompt + 一套允许的工具，放进一个独立的 queryLoop 里跑到终止。**
+
+LLM 不能创建新 agent 类型。它只能从注册表里选模板，写 prompt。AgentTool.call() 拿模板 + prompt → 产出一个运行中的实例（一个 async generator）。
+
+## 2026-06-11 — Fork vs 普通 Agent 决策
+
+| | Fork | 普通 Agent |
+|---|---|---|
+| **子 agent 角色** | 和父一样 | 和父不同 |
+| **system prompt** | 继承父的渲染后字节 | 独立生成 |
+| **工具池** | `useExactTools: true`，父的原始数组 | `assembleToolPool()`，独立组装 |
+| **首请求缓存** | 命中（字节级相同） | 冷启动 |
+| **需要父上下文吗** | 需要 | 不需要 |
+| **典型场景** | "继续刚才的工作" | "帮我去搜一下代码" |
+
+**为什么不是一直 fork**：fork 灌给子 agent 满脑子父的上下文。如果子任务是完全不同的领域（"帮我写下周团建邮件" vs 父在修核电站代码），无关上下文会干扰，3 个 turn 的绕路比缓存的 5 秒贵。
+
+## 2026-06-11 — Worktree 隔离
+
+### 为什么需要
+
+**防止并发 agent 互相踩脚。** 三个 worker 同时跑，都在同一目录：
+
+```
+Worker A: Write(src/login.ts, "重写")      Worker B: Read(src/login.ts) ← 读到什么？
+Worker A: git commit -m "重构"              Worker B: git commit -m "测试" ← commit 了啥？
+Worker C: npm install                       Worker A: npm test ← 依赖被改了
+```
+
+文件系统竞态 + Git 状态混乱 + 构建产物冲突。
+
+### 怎么解决
+
+`git worktree add .claude/worktrees/agent-xxx/ feature-branch`——创建完整的工作目录副本，共享 `.git`，各自工作在独立分支。Agent 结束 → 无改动自动删，有改动保留。
+
+### 代价
+
+创建 worktree 需要 `createAgentWorktree()` ~200-500ms。不是所有 agent 都开——toolOrchestration 保证串行写工具不冲突，大部分同步 agent 在主目录安全运行。
+
+## 2026-06-11 — 同步 Agent 的好处 vs 异步的延迟
+
+### 同步 agent 比异步多什么
+
+| | 同步 | 异步 |
+|---|---|---|
+| 结果可用时机 | **同一轮**继续处理 | 下 N 轮才看到 |
+| API 往返 | 省 1 轮（结果 inline） | 多 1 轮（等通知 + 消费） |
+| 上下文 | 连续，结果直接拼入 assistantMessages | 断裂——通知和前面的决策隔了 round |
+| 模型可做的事 | 看到结果后同一轮立刻修正 | 下一轮重新理解后修正 |
+
+```typescript
+// 同步：单轮多步
+模型: "查一下 auth" → Agent(Explore, prompt) → 结果: "validate.ts:42" → "我来修" → Edit(...)
+
+// 异步：多轮
+模型: "查一下 auth" → Agent(Explore, prompt, run_in_background: true) → "我启动了 agent"
+// --- 第 N 轮 ---
+<task-notification: validate.ts:42...>
+模型: "找到了，我来修" → Edit(...)
+```
+
+### 为什么不全用同步
+
+同步阻塞主线程——agent 跑 60 秒，用户 60 秒内按 ESC 无响应。Coordinator 下同步等价于"一个个等"——破坏并发协调。
+
+### 异步结果不一定是下一轮
+
+**可能是第 2 轮、第 N 轮，取决于主模型当前多忙。**
+
+机制 [query.ts:1568-1643](src/query.ts#L1568-L1643)：
+
+```
+Agent 完成 → enqueueAgentNotification() → 入队 priority: 'later'
+  ↓
+queryLoop 每轮 drain 队列
+  ├── 有 Sleep 工具?  → drain 'later' → ✅ 收到通知
+  ├── 无 Sleep + 有 tool 调用? → 只 drain 'next' → ❌ 跳过 'later'
+  └── 用户输入 prompt? → drain 'next' + 'later' → ✅ 收到通知
+```
+
+**Sleep 工具是关键**——模型通过调 Sleep 告诉系统"我在等，清一下后台消息"。
+
+| 场景 | 延迟 |
+|------|------|
+| 主模型调了 Sleep | 下一轮（"正好在等"） |
+| 主模型密集调工具 5 轮 | 可能第 5-6 轮（"忙完才看"） |
+| 5 个 agent 同时完成 | 下一轮一次性收 5 条通知（"批处理"） |
+
+## 2026-06-11 — 工具一定是 Agent 调用的吗
+
+**是。** 工具没有独立于 agent 的生命周期——所有工具的 `call()` 都在某个 agent 的 queryLoop 里执行。但**谁决定调用**分两种：
+
+```
+工具调用的决策方：
+
+├── 模型决定（99%+）
+│    模型产出 tool_use → runToolUse → tool.call()
+│    "agent 自己决定怎么干活"
+│
+└── 系统决定（<1%）
+     ├── 附件解析 [attachments.ts:2104](src/utils/attachments.ts#L2104) → FileReadTool.call()
+     ├── MCP server 代理 [entrypoints/mcp.ts:150](src/entrypoints/mcp.ts#L150) → 任意 tool
+     └── 这些也在 queryLoop 里，走完整的 runToolUse → checkPermissionsAndCallTool
+         决策不是模型做的，但执行载体还是 agent
+```
+
+两者都走 `runToolUse()` → 权限 + hook 检查。区别只在**谁决定**——模型或系统代码。
+
+## 2026-06-11 — Agent 工具系统的通用设计问题
+
+设计一个 agent 的 tooling 模块通常需要解决 11 个维度的问题。以下以 Claude Code 的设计为例逐一对照。
+
+### 1. 工具定义与发现
+
+**问题**：模型怎么知道有哪些工具？描述写太长吃 token，太短挑错。
+
+**Claude Code 做法**：`Tool<T>` 接口统一形状，`buildTool()` 注册，`description()` 动态生成，`prompt()` 注入额外上下文。`searchHint` 支持关键词匹配。`shouldDefer`/`alwaysLoad` 控制 schema 延迟。
+
+### 2. 输入校验
+
+**问题**：模型的 tool_use 参数可能不合法。太严 → 不灵活，太松 → 浪费 API。
+
+**Claude Code 做法**：两层校验。`inputSchema.parse()`（Zod 格式） + `validateInput()`（语义校验）。失败 → 提前生成 `is_error: true`，**不浪费 API 去执行**。
+
+### 3. 权限与安全
+
+**问题**：烦人的权限确认 vs 安全漏洞。auto 模式需要平衡。
+
+**Claude Code 做法**：`checkPermissions()` → `canUseTool()` → deny/allow rules + auto mode 分类器 + 用户交互。多来源规则按 priority 覆盖。`isDestructive()` 标记不可逆操作。
+
+### 4. 执行调度
+
+**问题**：多个 tool_use 串行还是并行？怎么决策？
+
+**Claude Code 做法**：`partitionToolCalls()` 按 `isConcurrencySafe()` 分区——只读并发，写入串行。`StreamingToolExecutor` 在 streaming 期间就开始执行。
+
+### 5. 上下文注入
+
+**问题**：工具需要哪些信息？太小不足，太大耦合。
+
+**Claude Code 做法**：`ToolUseContext` 140 行巨型对象——工具池、abortController、文件缓存、对话历史、链式追踪、renderedSystemPrompt。所有工具的 `call()` 从这里拿。
+
+### 6. 错误处理
+
+**问题**：工具出错怎么办？抛异常 vs 返回错误消息？
+
+**Claude Code 做法**：**异常转消息。** 5 层处理——不存在 → validateInput → checkPermissions → call() → 级联终止。`is_error: true` 的 tool_result 喂回模型。Bash 错误才级联，Read 不级联。
+
+### 7. 结果格式化
+
+**问题**：工具输出怎么变成模型能理解的文本？截断多少？
+
+**Claude Code 做法**：`mapToolResultToToolResultBlockParam()` 统一转换。`maxResultSizeChars` 截断。超大结果持久化到磁盘。`ONE_SHOT_BUILTIN_AGENT_TYPES` 省略 `<usage>`。
+
+### 8. 进度反馈
+
+**问题**：长任务怎么让用户知道"在跑，不是卡了"？
+
+**Claude Code 做法**：`ToolProgress<P>` 泛型——每个工具有自己的进度类型。`onProgress()` 回调。>2 秒无输出显示 BackgroundHint。
+
+### 9. 隔离与副作用
+
+**问题**：并发 agent 怎么不被互相干扰？
+
+**Claude Code 做法**：`isConcurrencySafe()` 声明 + partition 分区 + git worktree 按需创建。Agent 结束自动清理。
+
+### 10. 可扩展性
+
+**问题**：加新工具的门槛？第三方怎么提供工具？
+
+**Claude Code 做法**：`buildTool()` 统一入口——`name` + `call` + `inputSchema` + 7 个默认值。MCP 工具自动桥接。Plugin 注册。自定义 agent 通过 markdown frontmatter。
+
+### 11. 可观测性
+
+**问题**：出问题怎么排查？哪个 tool 在哪步出错？
+
+**Claude Code 做法**：`logEvent('tengu_tool_use_*')` 系列事件。`classifyToolError()` 分类。`toolDecisions` Map 记录权限来源。`queryTracking` 追踪 agent 调用链。OTel 集成。工具参数脱敏。
+
+### 总结表
+
+| 问题域 | 核心冲突 | Claude Code 的解决 |
+|--------|----------|-------------------|
+| 定义与发现 | 描述越长越准 vs 越省 token | `description()` 动态生成 + `searchHint` |
+| 输入校验 | 太严不灵活 vs 太松浪费 | Zod + `validateInput()` 两层 |
+| 权限安全 | 太频繁烦人 vs 太稀疏危险 | deny/allow rules + auto 分类器 |
+| 执行调度 | 并发快 vs 安全串行 | `isConcurrencySafe()` 声明式分区 |
+| 上下文注入 | 太小不足 vs 太大耦合 | `ToolUseContext` 统一 |
+| 错误处理 | 太激进误杀 vs 太宽松浪费 | 异常转消息 + Bash 才级联 |
+| 结果格式化 | 太长吃 token vs 太短缺信息 | 截断 + 持久化 + 特殊 case 省略 |
+| 进度反馈 | 太频繁风暴 vs 太稀疏"卡了" | 2 秒阈值 + 类型化 progress |
+| 隔离管理 | 太重慢 vs 太轻乱 | worktree 按需 + 自动清理 |
+| 可扩展性 | 太复杂吓人 vs 太简单不够 | `buildTool()` 默认值补全 |
+| 可观测性 | 太多贵 vs 太少没法排查 | 分事件 + 脱敏 + OTel |
+
+## 2026-06-11 — 普通工具 vs MCP 工具
+
+### 六个核心差异
+
+| | 普通工具 | MCP 工具 |
+|---|---|---|
+| **定义方式** | `buildTool()` TypeScript 代码 | MCP server JSON + `{ ...MCPTool }` spread |
+| **Schema** | Zod (`inputSchema`) | JSON Schema (`inputJSONSchema`) |
+| **call()** | 本地代码逻辑 | RPC 远程调用 (`client.callTool()`) |
+| **权限** | 可自己判断 `allow`/`deny`/`passthrough` | 永远 `passthrough`（auto 分类器决定） |
+| **并发安全** | 基于 input 动态判断 | 依赖服务器 `readOnlyHint`/`destructiveHint`（静态） |
+| **描述** | 可控，不需截断 | 需截断到 `MAX_MCP_DESCRIPTION_LENGTH` |
+
+### 注册方式不同
+
+[client.ts:1767-1832](src/services/mcp/client.ts#L1767-L1832) — MCP 工具不是 `buildTool()` 创建的，而是 `{ ...MCPTool, /* override */ }`。`MCPTool` 是预定义的半成品模板，每个具体 MCP 工具只覆盖差异字段：
+
+```typescript
+return {
+  ...MCPTool,                          // 通用模板（call/description/checkPermissions 等）
+  name: fullyQualifiedName,
+  mcpInfo: { serverName, toolName },
+  isMcp: true,
+  inputJSONSchema: tool.inputSchema,  // 不转 Zod
+}
+```
+
+### call() 是代理
+
+MCP 工具的 `call()` 不是执行本地代码，而是**发 MCP 协议请求给远程服务器**，把响应翻译成 `ToolResult` 格式。普通工具的 `call()` 直接调文件系统/网络/子进程。
+
+### 工具池组装
+
+[assembleToolPool](src/tools.ts#L345-L367) — 拼装顺序故意把 built-in 排在前面、MCP 排在后面：
+
+```typescript
+return uniqBy(
+  [...builtInTools].sort(byName).concat(allowedMcpTools.sort(byName)),
+  'name',
+)
+```
+
+`uniqBy` 保留第一次出现——built-in 同名优先。排序保证 prompt cache 稳定（built-in 是连续前缀，MCP 后置不会打断 cache 的 key 序列）。
+
+## 2026-06-11 — Abort Controller 三层次级联
+
+### 让工具中断的三层树
+
+```
+toolUseContext.abortController (root)     ← 用户 ESC → 整个 turn 终止
+  │ createChildAbortController()
+  ↓
+siblingAbortController (StreamingToolExecutor) ← Bash 错误 → 杀兄弟，不杀父
+  │ createChildAbortController()
+  ↓
+toolAbortController (单个 tool)           ← 权限拒绝 / Bash 子进程监听
+```
+
+### 每层的终止半径
+
+| 层 | 谁触发 | 终止什么 | 不终止什么 |
+|----|--------|---------|-----------|
+| root | 用户 ESC / 新消息 | 整个 turn | 异步子 agent |
+| sibling | Bash 错误 | 正在跑的兄弟 tool | root（queryLoop 继续） |
+| per-tool | 权限拒绝 / 子进程 signal | 单个 tool | 兄弟 tool |
+
+### 向上冒泡的逻辑
+
+[StreamingToolExecutor.ts:304-317](src/services/tools/StreamingToolExecutor.ts#L304-L317)：
+
+```typescript
+toolAbortController.signal.addEventListener('abort', () => {
+  if (
+    toolAbortController.signal.reason !== 'sibling_error' &&   // ← 不冒泡
+    !this.toolUseContext.abortController.signal.aborted
+  ) {
+    this.toolUseContext.abortController.abort(                 // ← 冒泡到 root
+      toolAbortController.signal.reason
+    )
+  }
+}, { once: true })
+```
+
+**`sibling_error` 不冒泡**——Bash 错误只杀兄弟，不回头杀父。**权限拒绝冒泡**——用户明确禁了，应该终止整个 turn。
+
+### "杀"子 agent 的本质
+
+不是 OS 层面的 `kill`。是三个 JavaScript 操作：
+
+```typescript
+// 1. 改 task 记录
+task.status = 'killed'
+// 2. 发 abort signal
+abortController.abort('user_request')
+// 3. 子 agent 下次 await 醒来 → 自检 signal.aborted → 清理 → return
+```
+
+子 agent 在等 `await callModel()` 时不会被中断——必须等当前 API 请求完成，下一个检查点才能看到 abort。但 agent 从不死循环（都是 `await` I/O），所以一定会在下一个 `await` 点响应。
+
+## 2026-06-11 — StreamingToolExecutor 的依赖处理
+
+### 问题
+
+模型可能在一轮里输出多个有依赖关系的 tool_use：
+
+```typescript
+// 模型在一个 assistant message 里同时输出：
+Write(file.ts, "new content")   // isConcurrencySafe: false
+Read(file.ts)                    // isConcurrencySafe: true
+```
+
+Read 需要看到 Write 的结果。如果并发执行，Read 可能读到旧内容。
+
+### 解决方案：隐式依赖满足，不需要声明
+
+靠两个保证：
+
+**执行保证** — `canExecuteTool()` [L129-135](src/services/tools/StreamingToolExecutor.ts#L129-L135)：
+
+```typescript
+canExecuteTool(isConcurrencySafe): boolean {
+  const executing = this.tools.filter(t => t.status === 'executing')
+  return executing.length === 0
+    || (isConcurrencySafe && executing.every(t => t.isConcurrencySafe))
+}
+```
+
+**输出保证** — `getCompletedResults()` [L412-439](src/services/tools/StreamingToolExecutor.ts#L412-L439)：结果按到达顺序 yield，不按完成顺序。即使工具 B 比 A 先完成，B 也要等 A yield 后再产出。
+
+### 流程示例
+
+```
+工具 1 (Write) 到达 → 没人跑 → 立即执行
+工具 2 (Read)  到达 → Write 在跑 + unsafe → canExecute? NO → queued
+工具 3 (Write) 到达 → Write 在跑 + unsafe → canExecute? NO → 自己 unsafe → break
+
+工具 1 完成 → processQueue() 重新扫描
+  工具 2 (Read)  → 没人跑了 → 立即执行
+  工具 3 (Write) → Read 在跑 + safe + 自己 unsafe → break
+
+工具 2 完成 → processQueue()
+  工具 3 (Write) → 没人跑 → 执行
+
+结果 yield 顺序: 1, 2, 3（始终和模型产出的顺序一致）
+```
+
+### 关键设计
+
+`processQueue()` 在每次 `executeTool().promise.finally` 中重新触发 [L402-404](src/services/tools/StreamingToolExecutor.ts#L402-L404)。这意味着只要有一个工具完成了，队列就重新扫描——不会因工具完成而阻塞后面的工具。
+
+**写入工具卡住队列，保证了依赖顺序；只读工具可并发，避免了无谓等待。**
