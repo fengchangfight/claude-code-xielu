@@ -145,3 +145,200 @@ Leaked source of **Anthropic's Claude Code CLI** (`@anthropic-ai/claude-code`), 
 ### 一句话总结
 
 **调模型 → 有 tool 就执行 tool 然后拼接消息继续调，没 tool 就跑 stop hooks 结束。中间穿插 compaction、错误恢复、fallback 重试、token budget 检查。** 这就是 Claude Code 能在一次用户请求中多轮调用工具直到任务完成的引擎。
+
+## 2026-06-11 — TombstoneMessage（墓碑消息）
+
+### 定义
+
+[src/types/message.ts:297-302](src/types/message.ts#L297-L302):
+
+```typescript
+interface TombstoneMessage {
+  type: 'tombstone'
+  originalType: 'assistant' | 'user' | 'system'
+  uuid: UUID        // ← 要删掉的那条消息的 uuid
+  timestamp: string
+}
+```
+
+### 用途
+
+**撤回已 yield 的消息。** 消费方匹配 `uuid`，找到对应消息，从 UI 和 transcript 中移除。
+
+### 使用场景
+
+[src/query.ts:712-718](src/query.ts#L712-L718): 模型 streaming 到一半触发 fallback（切备用模型），之前已 yield 的 assistant 消息变成孤儿——签名对新模型无效，原样发给 API 会 400。yield 一批 tombstone，UI 清掉旧消息，再重头 stream。
+
+```
+streaming 中 → fallback 触发 → yield tombstone(旧消息 uuid) → UI 删除旧消息 → 重新 stream
+```
+
+## 2026-06-11 — CCR 远程命令生命周期
+
+### 背景
+
+CCR (Claude Code Remote) 是手机 App / Web 端远程控制 CLI 的协议，跑在 `api.anthropic.com` 上。
+
+### 消息流
+
+```
+📱 手机  ──→  CCR 服务器  ──SSE──→  CLI worker
+           event_id: "evt_abc123"     enqueue({ uuid: "evt_abc123", mode: 'prompt' })
+```
+
+UUID 是 CCR 服务器生成的追踪 ID，CLI 只透传。
+
+### 三种 delivery 状态
+
+| 状态 | 触发点 | 含义 |
+|------|--------|------|
+| `received` | SSE 事件到达，[ccrClient.ts:444](src/cli/transports/ccrClient.ts#L444) | "CLI 收到了" |
+| `processing` | 队列消费，queryLoop 处理，[query.ts:1639](src/query.ts#L1639) | "AI 开始处理" |
+| `processed` | query() 正常结束，[query.ts:236](src/query.ts#L236) | "处理完成" |
+
+### 实现
+
+[src/utils/commandLifecycle.ts](src/utils/commandLifecycle.ts) — 全局单例 listener 模式：
+
+```typescript
+let listener: CommandLifecycleListener | null = null
+
+export function notifyCommandLifecycle(uuid: string, state: 'started' | 'completed') {
+  listener?.(uuid, state)  // → ccrClient.reportDelivery(uuid, 'processing' | 'processed')
+}
+```
+
+### 入队路径
+
+[src/cli/print.ts:3920-3928](src/cli/print.ts#L3920-L3928) — CCR 消息到达 → 提取 uuid → enqueue：
+
+```typescript
+onInboundMessage(msg) {
+  const { content, uuid } = extractInboundMessageFields(msg)
+  enqueue({ value: content, mode: 'prompt', uuid, skipSlashCommands: true })
+}
+```
+
+### consumedCommandUuids 不对称通知
+
+[src/query.ts:229-237](src/query.ts#L229-L237):
+
+```
+query() 创建空数组 → queryLoop push uuid + notify('started')
+                                 ↓
+                    queryLoop return 后:
+                    for uuid in consumedCommandUuids:
+                      notify('completed')     // 只在线程正常结束时触发
+```
+
+若 queryLoop 抛异常或被 `.return()` 终止，`yield*` 穿透，**不执行** completed 通知 → 命令只收到 `started` 没 `completed` → 上层检测到失败。
+
+## 2026-06-11 — QueryDeps（依赖注入 / Port 边界）
+
+### 定义
+
+[src/query/deps.ts:21-31](src/query/deps.ts#L21-L31):
+
+```typescript
+type QueryDeps = {
+  callModel: typeof queryModelWithStreaming  // 调 Claude API
+  microcompact: typeof microcompactMessages  // 缓存编辑级压缩
+  autocompact: typeof autoCompactIfNeeded    // 主动 token 压缩
+  uuid: () => string                          // 生成 UUID
+}
+```
+
+### 设计意图
+
+**给 queryLoop 的编排逻辑和外部 I/O 世界之间划一条边界（port），避免 spyOn 样板代码。**
+
+```
+编排逻辑（纯决策）                I/O 世界（副作用）
+──────────────                   ──────────────
+"该调模型了"             →       callModel()      →  HTTP SSE
+"该压缩了"               →       microcompact()   →  缓存编辑
+"太长了，主动压"          →       autocompact()   →  调 compaction agent
+"生成唯一 ID"            →       uuid()           →  crypto.randomUUID
+```
+
+### 为什么只有 4 个
+
+注释 [deps.ts:19-20](src/query/deps.ts#L19-L20) 说明：这 4 个是最常被 mock 的函数（每个被 6-8 个测试文件 spyOn）。先验证模式，后续可能加 `runTools`、`handleStopHooks` 等。
+
+### 为什么不用 spyOn
+
+spyOn 是**事后劫持**模块系统（依赖 Bun/jest 的模块 mock 机制），DI 是**事前声明**接口（依赖类型契约）。前者每个测试文件都要 import 模块 + spyOn，DI 只需 `params.deps = fakeDeps`。
+
+## 2026-06-11 — QueryEngine（Headless/SDK 会话管理器）
+
+### 定位
+
+[src/QueryEngine.ts:175-183](src/QueryEngine.ts#L175-L183):
+
+> QueryEngine owns the query lifecycle and session state for a conversation. One QueryEngine per conversation. Each submitMessage() call starts a new turn.
+
+**一句话：QueryEngine 是给 headless/SDK 用的 ask() 包装层，持有跨 turn 会话状态，产出 SDKMessage 流。**
+
+### 会话状态
+
+```typescript
+class QueryEngine {
+  mutableMessages: Message[]           // 消息历史，跨 turn 累积
+  readFileState: FileStateCache        // 文件读取缓存
+  permissionDenials: SDKPermissionDenial[]  // 权限拒绝
+  totalUsage: NonNullableUsage         // 累计 token 用量
+  discoveredSkillNames: Set<string>    // skill 发现追踪
+}
+```
+
+### submitMessage() 流程
+
+```
+submitMessage(prompt)
+  ├── 组装 system prompt / userContext / processUserInputContext
+  ├── processUserInput() → 处理斜杠命令、注入附件
+  ├── transcript 持久化
+  ├── 调 query()（即 queryLoop）
+  ├── 把 query() 产出的 Message 转成 SDKMessage yield 出去
+  └── 更新 totalUsage / permissionDenials
+```
+
+### 调用链
+
+[print.ts:2147](src/cli/print.ts#L2147) → `ask()` → `new QueryEngine()` → `engine.submitMessage()` → `query()` → `queryLoop()`
+
+### 和 queryLoop 的上下层关系
+
+```
+QueryEngine（会话级）
+  ├── 管：session 状态、系统提示词、transcript、用量、权限
+  └── 调 ↓
+
+queryLoop（turn 级）
+  └── 管：compaction、调模型、执行工具、错误恢复、继续/终止
+```
+
+### 使用范围
+
+**只被 headless/SDK 路径用**。REPL (TUI) 路径不走这里——REPL 有自己基于 React 的状态管理。
+
+## 2026-06-11 — 两种运行模式：REPL vs Headless/SDK
+
+| | REPL (TUI) | Headless / SDK |
+|---|---|---|
+| **入口** | `cli.tsx` → `main.tsx` | `--print` / SDK / CCR |
+| **启动命令** | `claude`（交互式） | `claude -p "..."` / SDK 调用 |
+| **UI** | React 19 + Ink 终端渲染 | 无 UI，只输出结构化数据 |
+| **交互方式** | 用户坐在终端前逐轮对话 | 程序调用，一次提交一个 prompt |
+| **输出格式** | React 组件树 → 终端字符 | `AsyncGenerator<SDKMessage>` |
+| **状态管理** | AppState + React hooks | QueryEngine 实例 |
+| **调 query()** | REPL 自己管理调用 | QueryEngine 代理调用 |
+
+### 两条路径汇合点
+
+```
+REPL (TUI):  用户输入 → REPL → query() → queryLoop ─→ Ink 渲染
+Headless:    程序调用 → ask() → QueryEngine → query() → queryLoop ─→ SDKMessage
+```
+
+`query()` / `queryLoop` 是共享核心。上层包装不同，下层编排相同。
