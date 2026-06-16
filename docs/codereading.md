@@ -1566,3 +1566,97 @@ if (backfilledClone && backfilledClone.file_path === processedInput.file_path) {
 5. **错误分类双轨**——`formatError`（给模型看）和 `classifyToolError`（给分析看）分离。模型拿到有用的错误文本，分析系统拿到可聚合的分类。
 
 **写入工具卡住队列，保证了依赖顺序；只读工具可并发，避免了无谓等待。**
+
+## 2026-06-16 — 省 Token 机制全景
+
+本次对话深入分析了整个代码库中所有服务于"省 token"的机制，共 30 个，分十大类。
+
+### 一、对话压缩 (5 个)
+
+| 机制 | 文件:行 | 做法 |
+|------|---------|------|
+| 完整压缩 | `compact.ts:387` — `compactConversation()` | LLM 将全历史压缩成 3-5K token 摘要 |
+| 部分压缩 | `compact.ts:772` — `partialCompactConversation()` | 只压缩一半，另一半保留原文 |
+| 自动压缩 | `autoCompact.ts:241` — `autoCompactIfNeeded()` | 窗口满前 13K token 主动触发 |
+| SM 压缩 | `sessionMemoryCompact.ts:514` | 复用后台预提取的笔记，省一次 LLM 调用 |
+| 反应压缩 | `query.ts:1118-1166` | 413 错误后才触发，平时不浪费 |
+
+压缩中的子策略：
+- `compact.ts:145` — 压缩前剥离图片/文档块，换 `[image]` 占位符
+- `compact.ts:122-130` — 恢复文件/skill 附件时有严格 token 预算（总量 50K，单文件 5K，单 skill 5K）
+- `compact.ts:1666` — `truncateToTokens()` 硬截断恢复内容
+
+### 二、工具结果裁切 (4 个)
+
+| 机制 | 文件:行 | 做法 |
+|------|---------|------|
+| 单工具持久化 | `toolResultStorage.ts:272` — `maybePersistLargeToolResult()` | 超 100K token 写磁盘，对话只留文件路径 |
+| 同轮聚合预算 | `toolResultStorage.ts:924` — `applyToolResultBudget()` | 并行结果总量超 200K 字符时落地 |
+| MCP 截断 | `mcpValidation.ts:200` — `truncateMcpContentIfNeeded()` | MCP 输出 25K token 截断 |
+| 缓存一致性 | `toolResultStorage.ts:390` — `ContentReplacementState` | 确保对相同结果做相同替换决策→前缀字节一致→cache hit |
+
+### 三、缓存编辑 / Microcompact (3 个)
+
+| 机制 | 文件:行 | 做法 |
+|------|---------|------|
+| 缓存编辑删除 | `microCompact.ts:305` + `claude.ts:3127-3163` | `cache_edits` API 在 KV 缓存中直接删除旧 tool_result，不破坏前缀 |
+| 时间触发清理 | `microCompact.ts:446` — `maybeTimeBasedMicrocompact()` | 距上次调用 >60min 清掉无用结果（缓存已过期） |
+| API 端清理 | `apiMicrocompact.ts:64` — `getAPIContextManagement()` | 180K 输入时触发服务端 `clear_tool_uses`/`clear_thinking` |
+
+### 四、Prompt 缓存 (4 个)
+
+| 机制 | `claude.ts:行` | 做法 |
+|------|---------------|------|
+| cache_control 标记 | `:3063` — `addCacheBreakpoints()` | 每请求精确 1 个标记，Ant/订阅用户 1h TTL |
+| cache_reference 复用 | `:3164-3202` | 已缓存 tool_result 加 reference 直接从 KV 读 |
+| 1h TTL | `:393` — `should1hCacheTTL()` | Ant/订阅用户 1h，普通 5min |
+| Sticky beta latch | `:1408-1456` | 动态 beta header 一旦发送就锁住，防缓存作废 |
+
+### 五、Fork 缓存共享 (3 个)
+
+| 机制 | 文件:行 | 做法 |
+|------|---------|------|
+| 虚假占位 tool_result | `forkSubagent.ts:91-155` — `buildForkedMessages()` | 所有 fork child 注入相同占位文本，保证前缀字节一致→cache 共享 |
+| 复用父 system prompt | `forkSubagent.ts:54-58` | 传已渲染字节，避免 GrowthBook 冷热差异导致缓存失效 |
+| 压缩 agent cache 共享 | `compact.ts:1136-1229` | 压缩 agent 复用主对话的前缀（同 system/tools/model），省 40-70K |
+
+### 六、输出管控 (3 个)
+
+| 机制 | 文件:行 | 做法 |
+|------|---------|------|
+| 默认 8K 上限 | `claude.ts:3394` + `context.ts:24` — `CAPPED_DEFAULT_MAX_TOKENS` | 压到 8K，只有 ~1% 请求重试到 64K |
+| Token budget 续命 | `query/tokenBudget.ts:45` — `checkTokenBudget()` | 花到 90% 自动 nudge 继续，3 次 <500 token 停止 |
+| 压缩输出限制 | `context.ts:12` — `COMPACT_MAX_OUTPUT_TOKENS=20K` | 压缩 API 输出限制 |
+
+### 七、延迟工具加载 (1 个)
+
+| 机制 | 文件:行 | 做法 |
+|------|---------|------|
+| 按需发送 schema | `claude.ts:1120-1172` — `isDeferredTool()` | 只发送已发现的工具 schema，未发现的用 `tool_reference` 存根 |
+
+### 八、消息裁剪 (4 个)
+
+| 机制 | 文件:行 | 做法 |
+|------|---------|------|
+| History Snip | `query.ts:396-410` | 裁剪超出窗口的旧消息 |
+| Context Collapse | `query.ts:440-447` | 折叠已归档消息为摘要 |
+| 媒体剥离 | `claude.ts:956` — `stripExcessMediaItems()` | 超 100 个从最旧开始删 |
+| 字段剥离 | `claude.ts:1283-1296` | 无工具搜索时剥离 `tool_reference`、`caller`、`advisor`、签名块 |
+
+### 九、文件去重 (1 个)
+
+| 机制 | 位置 | 做法 |
+|------|------|------|
+| 未变化短桩 | `FileReadTool/prompt.ts` — `FILE_UNCHANGED_STUB` | 文件未变返回短桩而非完整内容 |
+
+### 十、缓存监控 (1 个)
+
+| 机制 | 文件:行 | 做法 |
+|------|---------|------|
+| 两阶段检测 | `promptCacheBreakDetection.ts:247/437` | 请求前哈希匹配 + 请求后 token 对比，>5% & >2K 才报警 |
+
+### 关键洞察
+
+**Prompt Cache 是最大头**——一次 hit 省 50-70K token。Fork Subagent 的字节级前缀共享是其中最精妙的设计。
+**压缩/截断/延迟加载是辅助手段**，在缓存无法覆盖时兜底。
+**ContentReplacementState** 贯穿压缩和工具结果裁切两层——确保相同输入产生相同替换决策，是缓存命中的前提条件。
