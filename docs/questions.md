@@ -411,6 +411,86 @@ Fork 有缓存优势（首请求命中 prompt cache），为什么不全用 fork
 
 ### 11.3 为什么只有 Bash 错误触发 StreamingToolExecutor 的级联终止？
 
+> **答**：Bash 命令有隐式依赖链——`mkdir` 失败 → 后续 `cd`/`touch` 无意义。Read/WebFetch 错误不级联，因为一个文件读失败不影响另一个文件的搜索。这种选择性级联避免了"过度终止"。
+
+### 11.4 错误分类表为什么区分 ShellError 和一般 Error？
+
+> **答**：ShellError 是模型在 shell 中执行命令失败的产物——错误信息在 stderr 里，对模型有意义（"command not found: npmm" → 模型拼错了，修正即可）。一般 Error 可能包含敏感信息（堆栈、内部路径）。ShellError 不记 logError（因为不一定是代码 bug），一般 Error 要记。
+
+---
+
+## Part 12: 同步 vs 异步 + 工具调用澄清（新增于 2026-06-11）
+
+### 12.1 同步 Agent 有什么好处？
+
+> **答**：三点：(1) 结果同一轮立即可用——省一轮 API 往返；(2) 上下文不中断——不像异步那样在断开的 turn 重新理解；(3) 模型可以"看了结果立刻改"——Explore → Edit 同一个 turn。代价是阻塞主线程。
+
+### 12.2 异步结果不一定是下一轮？
+
+> **答**：不一定。队列优先级 `later` vs `next` + Sleep 工具控制 drain 时机。延迟可 1 轮到 5-6 轮不等。
+
+### 12.3 工具一定是 Agent 调用的吗？
+
+> **答**：是。所有工具都在某个 agent 的 queryLoop 里执行。决策方分两种：模型决定（99%+）和系统决定（<1%，附件解析、MCP 代理）。
+
+### 12.4 设计 Agent 工具系统的通用问题？
+
+> **答**：11 个维度：定义发现、输入校验、权限安全、执行调度、上下文注入、错误处理、结果格式化、进度反馈、隔离、可扩展性、可观测性。Claude Code 在每个维度都有明确的解决方案。
+
+### 12.5 Sleep 工具的作用？
+
+> **答**：改变了 drain 优先级——从 `next` 到 `later`。模型调 Sleep = "我在等，清后台消息"。task-notification 有机会被消费。
+
+---
+
+## Part 13: MCP 工具 + Abort + 依赖处理（新增于 2026-06-11）
+
+### 13.1 普通工具和 MCP 工具有什么本质区别？
+
+> **答**：六个差异：定义（`buildTool()` vs `{ ...MCPTool }`）、Schema（Zod vs JSON Schema）、call()（本地 vs RPC）、权限（可自己判断 vs 永远 `passthrough`）、并发安全（动态 input 判断 vs 静态 hints）、描述（可控 vs 需截断）。
+
+### 13.2 Abort Controller 的三层树？
+
+> **答**：root（用户 ESC → 整个 turn）→ sibling（Bash 错误 → 杀兄弟）→ per-tool（权限拒绝 / Bash 子进程）。`sibling_error` 不冒泡到 root。子 agent 的"杀"实质是 abort signal + 自检——不是 OS kill。
+
+### 13.3 StreamingToolExecutor 的依赖处理？
+
+> **答**：`isConcurrencySafe` 分区保证——写入工具卡住后续队列，只读工具可并发。`getCompletedResults` 按到达顺序 yield。依赖隐式满足，不需声明。
+
+---
+
+## Part 14: toolExecution.ts 统一执行管道（新增于 2026-06-11）
+
+### 14.1 toolExecution.ts 解决的核心问题是什么？
+
+> **答**：四十多种工具共享同一个执行管道——找定义 → Zod 校验 → validateInput 语义校验 → checkPermissions 权限 → preToolUse hooks → call() 执行 → postToolUse hooks → 结果截断 → 错误处理。工具作者只写 `call()`，其余全在这里。如果每个工具自己处理这些步骤，四十多种工具要重复四十多次。
+
+### 14.2 runToolUse、streamedCheckPermissionsAndCallTool、checkPermissionsAndCallTool 三者的关系是什么？
+
+> **答**：`runToolUse` 是 async generator 入口（逐条 yield 消息）。它调 `streamedCheckPermissionsAndCallTool`，后者把 Promise 的结果（`checkPermissionsAndCallTool` 是 Promise-based）转成 async iterable——`onToolProgress` 回调 → `stream.enqueue(progress)` → generator 消费方立刻 yield。`checkPermissionsAndCallTool` 是 ~1150 行的管道核心——从 Zod 校验到 call() 的全流程。
+
+### 14.3 Zod 校验和 validateInput 的区别是什么？
+
+> **答**：Zod 管格式（"file_path 是 string"），validateInput 管语义（"file_path 指向的文件真的存在吗"）。ReadTool 的 validateInput 检查文件是否存在——不存在提前报错，省 API。双层—语法在前，语义在后。
+
+### 14.4 backfillObservableInput 和 call() 的 input 之间有什么关系？
+
+> **答**：backfill 补全 observers（SDK stream、transcript、hooks）看到的字段（如 ReadTool 扩展相对路径为绝对路径）。但 `call()` 拿到的是**模型原始 input**——保持 transcript/VCR 回放哈希稳定。只有当 hook 修改了 input 时，call() 才拿到修改后的版本。
+
+### 14.5 checkPermissionsAndCallTool 的递归重试机制是什么？
+
+> **答**：permission deny hooks 可能返回 `retry: true`（等用户改完设置后重试）。这种情况下 `checkPermissionsAndCallTool` 重新执行整个管道——不是重试 call()，是重试包括权限检查在内的完整流程。最多重试一次。
+
+### 14.6 toolExecution.ts 最精妙的设计点是什么？
+
+> **答**：(1) 单一管道——所有工具统一入口，不重复；(2) 双层校验——Zod 拦截格式，validateInput 拦截语义，提前省 API；(3) backfill 保持 transcript 稳定——model 原文保留，扩展字段只在 observer 可见；(4) progress 和 result 合并到一个 async iterable；(5) 异常全捕获——`is_error: true` 消息化，不炸到 queryLoop；(6) 递归权限重试——不跳过权限检查。
+
+### 11.2 为什么错误"不抛"而是变成消息？
+
+> **答**：核心哲学——**错误不崩溃，而是变成消息。** 所有错误包装成 `is_error: true` 的 tool_result 喂回模型，让模型自己决定（重试？换方案？报告用户？）。这和传统软件 try/catch 做分支判断不同——AI agent 把错误当作另一种输入交给模型的自然语言推理去处理。优势：模型可以自适应——文件不存在就 ls 看看有什么文件；权限拒绝就问用户；bash 失败就修命令重试。
+
+### 11.3 为什么只有 Bash 错误触发 StreamingToolExecutor 的级联终止？
+
 > **答**：Bash 命令有隐式依赖链——`mkdir` 失败 → 后续 `cd`/`touch` 无意义。Read/WebFetch 错误不级联，因为一个文件读失败不影响另一个文件的搜索。这种选择性级联避免了"过度终止"——一个 Grep 出错不该杀掉 5 个其他搜索。
 
 ### 11.4 错误分类表为什么区分 ShellError 和一般 Error？

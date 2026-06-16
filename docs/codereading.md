@@ -1487,4 +1487,82 @@ canExecuteTool(isConcurrencySafe): boolean {
 
 `processQueue()` 在每次 `executeTool().promise.finally` 中重新触发 [L402-404](src/services/tools/StreamingToolExecutor.ts#L402-L404)。这意味着只要有一个工具完成了，队列就重新扫描——不会因工具完成而阻塞后面的工具。
 
+## 2026-06-11 — toolExecution.ts 白话解读（工具执行的统一管道）
+
+### 做什么
+
+1746 行。所有工具的**统一执行管道**。不是某个工具的实现——是每一个工具从 API 到执行结果中间经过的那道门。
+
+模型说 `Read(file_path="foo.ts")`。字符串到了 queryLoop，需要变成 `FileReadTool.call()` 的执行结果。但中间经过：找工具定义 → Zod 校验 → validateInput 语义校验 → checkPermissions 权限 → preToolUse hooks → call() → postToolUse hooks → 截断 → formatError。四十多种工具不能每个都自己写一遍这些。toolExecution.ts 把所有步骤装进一个管道——**工具作者只写 `call()`，其余的全在这。**
+
+### 三大核心函数
+
+```
+runToolUse()                                     [L337] — 入口大门
+  └── streamedCheckPermissionsAndCallTool()      [L492] — 进度桥
+        └── checkPermissionsAndCallTool()        [L599] — 管道核心(~1150行)
+              ├── inputSchema.safeParse()        → 第1关：Zod格式
+              ├── tool.validateInput()           → 第2关：语义
+              ├── canUseTool()                   → 第3关：权限
+              ├── executePreToolUseHooks()       → 第4关：hook改input
+              ├── backfillObservableInput        → 补全字段
+              ├── tool.call()                    → 第5关：执行
+              ├── executePostToolUseHooks()      → 第6关：hook改结果
+              └── truncateToolResult()           → 第7关：截断
+```
+
+### runToolUse — 入口大门
+
+[L337-490](src/services/tools/toolExecution.ts#L337-L490)。async generator。先找工具定义——两层查找：
+
+1. `findToolByName(currentTools, toolName)` — 当前可见工具（受 deny rules 过滤）
+2. `findToolByName(allBaseTools, toolName)` — alias fallback（老 transcript 用 `Task` 而非 `Agent`）
+
+找到工具后，先查 abort signal，然后调 `streamedCheckPermissionsAndCallTool`。
+
+### streamedCheckPermissionsAndCallTool — 进度桥
+
+[L492-570](src/services/tools/toolExecution.ts#L492-L570)。**把 Promise 的结果转成 async iterable**。`checkPermissionsAndCallTool` 是 Promise-based（一次性返回 results[]），但 `runToolUse` 是 generator——需要在 call() 执行过程中逐条 yield progress。
+
+解决方案：手动 `Stream` —— `checkPermissionsAndCallTool` 的 `onToolProgress` 回调 → `stream.enqueue(progress)`；完成 → `stream.enqueue(results[])`；闭流 → `stream.done()`。`runToolUse` 的 `for await (const update of stream)` 在 progress 到来时立刻 yield。
+
+### checkPermissionsAndCallTool — 管道核心
+
+[L599-1745](src/services/tools/toolExecution.ts#L599-L1745)（~1150 行，占文件 2/3）。6 步层层递进：
+
+**第 1 关：Zod 格式校验** [L614-680] — `inputSchema.safeParse(input)`。格式不通过 → `<tool_use_error>InputValidationError: ...`。精妙点：deferred tool 没有被发送过 schema → `buildSchemaNotSentHint()` 拼接 "this tool's schema was not sent" → 模型知道要调 ToolSearch 补发。
+
+**第 2 关：validateInput 语义校验** [L683-723] — 格式对了，但内容合法吗？ReadTool 检查文件是否存在，EditTool 检查 old_string 是否在文件里。比 Zod 高一层——语义而非语法。提前失败省 API。
+
+**第 3 关：权限确认** [L850-1132] — `canUseTool(tool.name, input)`。不是简单的 allow/deny——内部有 auto 分类器、用户对话框、deny rules、hook 回调。精妙点：**递归重试**。Deny hooks 可能返回 `retry: true` → `checkPermissionsAndCallTool` 重新执行整个管道（不是重试 call()，是重试包括权限检查在内的完整流程）。
+
+**第 4 关：backfill + hook 修改** [L1181-1205] — `backfillObservableInput` 补全 observers 看到但 model 原文缺的字段。关键：call() 拿到的是 model 的原始 file_path（保持 transcript 哈希稳定），不是 backfill 后的路径。
+
+```typescript
+if (backfilledClone && backfilledClone.file_path === processedInput.file_path) {
+  // 恢复 model 的原始 file_path
+  callInput = { ...processedInput, file_path: callInput.file_path }
+}
+```
+
+**第 5 关：tool.call()** [L1206-1222] — 实际执行。`call()` 收到 ToolUseContext 精确副本 + `toolUseId` + `userModified` + `onProgress` 回调。
+
+**第 6 关：后处理** — `executePostToolUseHooks` → `truncateToolResult`（超大结果持久化到磁盘）→ 返回最终 results[]。
+
+### 异常处理：统一捕获
+
+[L1620-1745] — 整个 try 包裹 `call()`。异常被 catch → `formatError()` 生成给模型看的文本 → `classifyToolError()` 生成给 telemetry 看的分类 → `PostToolUseFailure` hooks → 返回 `is_error: true` 的 tool_result。**异常不逃逸到 queryLoop。**
+
+### 精妙之处
+
+1. **双重校验（Zod + validateInput）**——格式错误 Zod 拦截，语义错误 validateInput 提前发现。不浪费 API。
+
+2. **backfill 保持 transcript/VCR 哈希稳定**——模型原文保留，backfill 只在 observers 侧生效。
+
+3. **progress 和 result 合并到一个 async iterable**——`streamedCheckPermissionsAndCallTool` 让 generator 逐条 yield progress 和 result，不需要两套回调。
+
+4. **递归权限重试**——deny hooks 返回 `retry: true` → 重新执行完整管道，不跳过权限检查。
+
+5. **错误分类双轨**——`formatError`（给模型看）和 `classifyToolError`（给分析看）分离。模型拿到有用的错误文本，分析系统拿到可聚合的分类。
+
 **写入工具卡住队列，保证了依赖顺序；只读工具可并发，避免了无谓等待。**
