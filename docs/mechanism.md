@@ -1,18 +1,39 @@
-## 2026-06-16 — 省 Token 机制搜索方法
+# Investigation Techniques & Mechanisms
 
-### 有效搜索模式
+## 2026-06-17: Memory System Exploration
 
-1. **关键词组合搜索**：`compact`, `snip`, `truncat`, `token`, `budget`, `withhold`, `collapse`, `summariz`, `cache`, `compress` 覆盖了所有省 token 机制
+### File Discovery Patterns
 
-2. **API 层搜索**：在 `src/services/api/claude.ts` 中搜索 `cache_control`, `cache_edits`, `cache_reference`, `skipCacheWrite` 可定位所有 prompt 缓存相关逻辑
+- Glob `**/*memory*` and `**/*memory*/**` — catches both memory-named files and memory subdirectories
+- Follow up with `**/memdir/**` for the core memory subsystem
+- Cross-reference with `**/extractMemories/**`, `**/SessionMemory/**`, `**/teamMemorySync/**`
 
-3. **压缩目录全量扫描**：`src/services/compact/` 下共 11 个文件，各司其职（完整压缩、部分压缩、自动压缩、SM 压缩、microcompact、API 端清理等）
+### Key Source Files
 
-4. **feature flag 搜索**：`HISTORY_SNIP`, `CONTEXT_COLLAPSE`, `CACHED_MICROCOMPACT`, `REACTIVE_COMPACT`, `FORK_SUBAGENT` 都是 ant-only 省 token feature，用 `feature('XXX')` 做死码消除
+| File | Role |
+|------|------|
+| `src/memdir/memoryTypes.ts` | Type taxonomy, prompt text blocks |
+| `src/memdir/memdir.ts` | `loadMemoryPrompt()`, `buildMemoryLines()`, entrypoint truncation |
+| `src/memdir/findRelevantMemories.ts` | Sonnet-based memory selector |
+| `src/memdir/memoryScan.ts` | Directory scanning + manifest formatting |
+| `src/memdir/memoryAge.ts` | Staleness calculations |
+| `src/memdir/paths.ts` | Auto-memory path resolution |
+| `src/services/extractMemories/extractMemories.ts` | Background extraction agent |
+| `src/services/teamMemorySync/index.ts` | Team memory bidirectional sync |
+| `src/services/teamMemorySync/secretScanner.ts` | Credential detection |
+| `src/services/SessionMemory/sessionMemory.ts` | Session-level memory |
+| `src/utils/memoryFileDetection.ts` | Path classification (auto-managed vs user-managed) |
 
-5. **跨文件追踪 ContentReplacementState**：从 `toolResultStorage.ts:390` 的定义出发，grep `contentReplacement` 可追踪到 query.ts、Tool.ts、forkedAgent.ts、sessionStorage.ts、sessionRestore.ts 等所有消费点
+### Grep Patterns
 
-### 工具使用模式
+- Search for `feature(` calls to find gating conditions: `grep "feature\(.*[Mm]em" src/`
+- Find memory path utilities: `grep "getAutoMemPath\|isAutoMemPath\|memoryDir" src/`
+- Track system prompt injection: `grep "loadMemoryPrompt\|buildMemoryLines" src/`
 
-- **多 agent 并行搜索**：将搜索分为两个 agent（一个搜 API 层 + 工具层，一个搜压缩层 + 全局关键词），覆盖不同关注面
-- **先读已有文档**：`docs/codereading.md` 已记录了 queryLoop 中的 compact/snip/budget 相关流程，作为搜索起点
+### Design Investigation Approach
+
+1. Start at `memdir.ts` → `loadMemoryPrompt()` for the top-level dispatch
+2. Follow `paths.ts` for storage location logic
+3. Trace `extractMemories.ts` for background extraction flow
+4. Cross-check `findRelevantMemories.ts` for recall mechanism
+5. Review `teamMemorySync/` for multi-user collaboration layer
